@@ -9,6 +9,7 @@
     "lint": "eslint",
     "test:sheet-match": "tsx scripts/test-sheet-match.ts",
     "test:sheet-workbook": "tsx scripts/test-sheet-workbook.ts",
+    "test:sheet-clean": "tsx scripts/test-sheet-clean.ts",
     "test:azambuja-window": "tsx scripts/test-azambuja-window.ts",
     "test:trackit-fallback": "tsx scripts/test-trackit-fallback.ts",
     "test:azambuja-seconds": "tsx scripts/test-azambuja-seconds.ts",

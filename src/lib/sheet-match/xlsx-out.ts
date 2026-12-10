@@ -129,8 +129,8 @@ export const WW_COL = "WW";
 // VV itself is defined in common.ts (VV_COL), not here — see the file-level
 // comment above and common.ts's own comment on VV_COL for why. It's still a
 // TECH_COL for every positioning/hiding/width purpose in this file.
-const TECH_COLS = [ZZ_COL, YY_COL, XX_COL, WW_COL, VV_COL] as const;
-const TECH_COL_SET: ReadonlySet<string> = new Set(TECH_COLS);
+export const TECH_COLS = [ZZ_COL, YY_COL, XX_COL, WW_COL, VV_COL] as const;
+export const TECH_COL_SET: ReadonlySet<string> = new Set(TECH_COLS);
 
 // Light tints — dark enough to read at a glance, light enough to keep the cell
 // text legible. ARGB (leading FF = opaque).
@@ -152,11 +152,11 @@ export const FILL_TRACKIT = "FFB6E3C6";
 export const FILL_ORANGE = "FFF8CBAD";
 // Header row fill — matches the transporter's own export exactly
 // (Ficheiro_Horários_TFS_12-09-2026.xlsx, confirmed FFC000 / ARGB FFFFC000).
-const FILL_HEADER = "FFFFC000";
+export const FILL_HEADER = "FFFFC000";
 // Standardized font, per the administrator's request — applied to every
 // visible cell (header + data), never to the hidden ZZ/YY/XX technical
 // columns, same exception already used for color/border/alignment below.
-const FONT_NAME = "Aptos Narrow";
+export const FONT_NAME = "Aptos Narrow";
 // Number format for the Chegada/Saída cells — see the style loop below.
 export const TIME_CELL_NUMFMT = "dd\\-mm\\-yyyy hh:mm:ss";
 
@@ -194,13 +194,6 @@ export async function buildSheetWorkbook(
     ...header,
     ...TECH_COLS.filter((c) => !header.includes(c)),
   ];
-  // Last 1-indexed column that isn't one of our own hidden technical columns
-  // — the real file's autofilter/header-fill stop there too, not at ZZ/YY/XX.
-  let lastVisibleCol = 0;
-  outHeader.forEach((h, i) => {
-    if (!TECH_COL_SET.has(h)) lastVisibleCol = i + 1;
-  });
-
   const wb = new ExcelJS.Workbook();
   wb.creator = "routing/sheet-match";
   wb.created = new Date();
@@ -246,11 +239,18 @@ export async function buildSheetWorkbook(
 
   const lastRow = rows.length + 1; // + header
 
-  // Autofilter over the whole data range (header + every row), stopping at
-  // the last real column — same footprint as the transporter's own export.
+  // Autofilter over the whole data range (header + every row), INCLUDING the
+  // hidden technical columns. Sorting through the filter only reorders the
+  // columns inside its range: with the range stopping at the last visible
+  // column (the old footprint), the admin's usual "sort by ROTA" moved A:AD
+  // and left ZZ/YY/XX/VV behind, so every snapshot/plan comparison pointed at
+  // another row (Ficheiro Horários TFS 08-12 / 09-12-2026: ~490 of ~510 rows
+  // painted 🟧, ~160 false 🟨). The hidden columns' filter buttons aren't
+  // visible, so the file looks the same. The clean "para envio" export
+  // (xlsx-clean.ts) drops the technical columns and restores the old footprint.
   ws.autoFilter = {
     from: { row: 1, column: 1 },
-    to: { row: lastRow, column: lastVisibleCol },
+    to: { row: lastRow, column: outHeader.length },
   };
 
   // Thin grid border ("Contornos" + "Interior") + centered horizontal

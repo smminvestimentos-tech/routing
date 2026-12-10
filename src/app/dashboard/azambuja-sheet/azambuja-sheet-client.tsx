@@ -29,6 +29,12 @@ type Result = {
   relatorio?: { used: boolean; sheetRoutes: number; reportRoutes: number; common: number; warning?: string };
 };
 
+type CleanResult = {
+  filename: string;
+  fileBase64: string;
+  summary: { rows: number; routes: number; removedColumns: string[]; keptColumns: number };
+};
+
 const XLSX_MIME =
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
@@ -97,6 +103,36 @@ export function AzambujaSheetClient() {
     wrongSlot.push(
       "Um dos ficheiros parece estar no campo errado — a folha de horários vai em «Ficheiro .xlsx».",
     );
+
+  // ---- «Exportar para envio» (folha já revista → ficheiro limpo) ----------
+  const cleanRef = useRef<HTMLInputElement>(null);
+  const [cleanFile, setCleanFile] = useState<File | null>(null);
+  const [cleanBusy, setCleanBusy] = useState(false);
+  const [cleanError, setCleanError] = useState<string | null>(null);
+  const [cleanResult, setCleanResult] = useState<CleanResult | null>(null);
+
+  async function exportClean() {
+    if (!cleanFile || cleanBusy) return;
+    setCleanBusy(true);
+    setCleanError(null);
+    setCleanResult(null);
+    try {
+      const body = new FormData();
+      body.append("file", cleanFile);
+      const res = await fetch("/api/azambuja-sheet/clean", { method: "POST", body });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setCleanError(json.error ?? `Erro ${res.status}.`);
+        return;
+      }
+      setCleanResult(json as CleanResult);
+      download((json as CleanResult).fileBase64, (json as CleanResult).filename);
+    } catch {
+      setCleanError("Falha de rede ao gerar o ficheiro para envio.");
+    } finally {
+      setCleanBusy(false);
+    }
+  }
 
   function reset() {
     setFile(null);
@@ -333,6 +369,66 @@ export function AzambujaSheetClient() {
         )}
       </section>
 
+      <section className="mt-6 rounded-xl border border-black/10 bg-white/70 p-5 shadow-xs backdrop-blur-md dark:border-white/15 dark:bg-neutral-900/70">
+        <h2 className="text-base font-semibold">Exportar para envio</h2>
+        <p className="mt-1 text-sm text-black/60 dark:text-white/60">
+          Depois de rever e corrigir no Excel o ficheiro descarregado acima,
+          carrega-o aqui. Recebes o ficheiro pronto para o email:{" "}
+          <strong>sem</strong> as colunas Confiança, Real, Dia Serviço e Armazém,{" "}
+          <strong>sem</strong> as colunas técnicas ocultas e{" "}
+          <strong>sem</strong> cores de alerta, ordenado por <strong>ROTA</strong>.
+          As tuas correções (horas, matrículas) ficam todas. Não é preciso apagar
+          nada à mão.
+        </p>
+        <label className="mt-4 flex flex-col gap-2 text-sm">
+          <span className="font-medium">Ficheiro revisto .xlsx</span>
+          <input
+            ref={cleanRef}
+            type="file"
+            accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            onChange={(e) => {
+              setCleanFile(e.target.files?.[0] ?? null);
+              setCleanError(null);
+              setCleanResult(null);
+            }}
+            className="text-sm file:mr-3 file:rounded-md file:border file:border-black/15 file:bg-white/75 file:px-3 file:py-1.5 file:text-sm file:font-medium hover:file:bg-white dark:file:border-white/20 dark:file:bg-neutral-900/75 dark:hover:file:bg-neutral-900"
+          />
+        </label>
+        <div className="mt-4 flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={() => void exportClean()}
+            disabled={!cleanFile || cleanBusy}
+            className="rounded-md bg-foreground px-4 py-2 text-sm font-medium text-background transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {cleanBusy ? "A gerar…" : "Gerar ficheiro para envio"}
+          </button>
+          {cleanResult && (
+            <button
+              type="button"
+              onClick={() => download(cleanResult.fileBase64, cleanResult.filename)}
+              className={chipClass}
+            >
+              Descarregar novamente
+            </button>
+          )}
+        </div>
+        {cleanError && (
+          <div className="mt-4 rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300">
+            {cleanError}
+          </div>
+        )}
+        {cleanResult && (
+          <p className="mt-4 text-sm text-black/70 dark:text-white/70">
+            <strong>{cleanResult.filename}</strong> · {cleanResult.summary.rows} linhas ·{" "}
+            {cleanResult.summary.routes} rotas
+            {cleanResult.summary.removedColumns.length > 0
+              ? ` · removidas: ${cleanResult.summary.removedColumns.join(", ")}`
+              : " · nenhuma coluna interna encontrada"}
+          </p>
+        )}
+      </section>
+
       <section className="mt-8 text-sm text-black/60 dark:text-white/60">
         <h2 className="mb-2 font-medium text-black/80 dark:text-white/80">
           Como funciona
@@ -426,8 +522,11 @@ export function AzambujaSheetClient() {
           <span className="rounded bg-red-300 px-1 dark:text-black">vermelho</span>{" "}
           nos casos de <strong>«sem cobertura GPS»</strong> — não há dados nossos
           para confirmar a rota, é preciso verificar à mão (Transpogest). Colunas
-          técnicas ocultas <strong>ZZ / YY / XX</strong> guardam a sugestão e as
-          horas originais — não as apagues.
+          técnicas ocultas <strong>ZZ / YY / XX / WW / VV</strong> guardam a
+          sugestão, as horas originais e a matrícula planeada — não as apagues.
+          Ordenar pelo filtro (por exemplo por ROTA) é seguro: o filtro abrange
+          também estas colunas, que acompanham as linhas. Para o email, usa{" "}
+          <strong>Exportar para envio</strong> em vez de apagar colunas à mão.
         </p>
 
         <h2 className="mt-5 mb-2 font-medium text-black/80 dark:text-white/80">
