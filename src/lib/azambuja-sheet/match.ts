@@ -173,6 +173,8 @@ export type MatchSummary = {
   review: number;
   /** rows that arrived with both times filled and were kept verbatim */
   kept: number;
+  /** of `kept`: blank rows that took the times of a filled twin (same store, same run) */
+  twin: number;
   /** blank rows passed through untouched */
   passthrough: number;
   /** rows flagged "🔄 Possível troca de viatura" */
@@ -509,6 +511,58 @@ export function groupWindowMs(
   return { loMs, hiMs, depHiMs };
 }
 
+// Free-text CICLO ("Noturno", "Partenariados", "Viatura Guarda"…): no HH:MM to
+// bound by, so groupWindowMs falls back to the strict service day. The labels
+// in FREE_TEXT_CICLO_EQUIVALENTS are NOT free text (they map to a window).
+export function isFreeTextCiclo(raw: unknown): boolean {
+  return matchCiclo(raw) == null;
+}
+
+// A free-text route's window also reaches its own hand-filled (kept) rows ±
+// this, when they fall outside the service day. Ficheiro 09-12-2026, ROTA
+// 186566951 «Partenariados»: 7003 C kept at 08/12 23:34, the 7001 carga just
+// before (08/12 23:00–23:30) was rejected by the 00:00–24:00 window. The kept
+// times are the route's own evidence of when it really ran; the pad matches
+// CICLO_PAD_MS and the extension never goes past KEPT_SPAN_CAP_MS from the day.
+export const KEPT_SPAN_PAD_MS = CICLO_PAD_MS;
+const KEPT_SPAN_CAP_MS = 12 * 3_600_000;
+
+/**
+ * Per ROTA, the [lo, hi] epoch-ms span of the rows that came with BOTH times
+ * (Lisbon wall-clock), for routes whose CICLO is free text. Used to size the
+ * stops query in the route handler; runMatch computes the same from its own
+ * kept rows (after discarding implausible ones).
+ */
+export function freeTextKeptSpanMs(
+  day: string,
+  records: SheetRecord[],
+  cols: Pick<ResolvedColumns, "chegadaCol" | "saidaCol" | "cicloCol">,
+  rawRecords?: SheetRecord[],
+): { loMs: number; hiMs: number } | null {
+  if (!cols.cicloCol) return null;
+  let lo = Infinity;
+  let hi = -Infinity;
+  records.forEach((r, i) => {
+    if (!isFreeTextCiclo(r[cols.cicloCol!])) return;
+    const c = String(r[cols.chegadaCol] ?? "").trim();
+    const s = String(r[cols.saidaCol] ?? "").trim();
+    if (!c || !s) return;
+    const a = dmyhmEpoch(normalizeDateTimeCell(c, rawRecords?.[i]?.[cols.chegadaCol], day));
+    const d = dmyhmEpoch(normalizeDateTimeCell(s, rawRecords?.[i]?.[cols.saidaCol], day));
+    if (a != null) lo = Math.min(lo, a);
+    if (d != null) hi = Math.max(hi, d);
+  });
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null;
+  return clampKeptSpan(day, lo - KEPT_SPAN_PAD_MS, hi + KEPT_SPAN_PAD_MS);
+}
+
+function clampKeptSpan(day: string, loMs: number, hiMs: number): { loMs: number; hiMs: number } {
+  return {
+    loMs: Math.max(loMs, lisbonEpoch(day, 0) - KEPT_SPAN_CAP_MS),
+    hiMs: Math.min(hiMs, lisbonEpoch(day, DAY_MIN) + KEPT_SPAN_CAP_MS),
+  };
+}
+
 // Epoch-ms [lo, hi) bounds for the stops/pings query for the whole file: the
 // union of every row's groupWindowMs. With only same-day / free-text CICLOs
 // this is exactly the service day; a "…-1" pushes lo back, a "…+1" pushes hi
@@ -666,6 +720,11 @@ type Work = {
   annulled: boolean;
   /** horas que vinham no ficheiro numa linha do pátio impossível (ver unkeep) */
   unkept: { c: string; s: string; why: string } | null;
+  /**
+   * linha vazia que herdou as horas de uma linha preenchida da mesma paragem
+   * (mesma loja, seguida, na mesma rota): índice dessa linha (ver «gémeas»)
+   */
+  twinIdx: number | null;
 };
 
 // "DD-MM-YYYY HH:MM[:SS]" (normalizeDateTimeCell's output, Lisbon wall-clock)
@@ -1038,6 +1097,7 @@ export function runMatch(args: RunMatchArgs): RunMatchResult {
       raqNote,
       annulled,
       unkept: null,
+      twinIdx: null,
     };
   });
 
@@ -1163,6 +1223,39 @@ export function runMatch(args: RunMatchArgs): RunMatchResult {
     }
   }
 
+  // «Gémeas»: a store-group run is ONE physical visit, so all its rows share
+  // the same Chegada/Saída. When one row of the run came filled (kept) and a
+  // twin came completely blank, the twin takes the kept row's times — before
+  // this, kept rows were left out of grouping and the blank twin went to the
+  // GPS on its own, where the stop was usually unusable (ficheiro 09-12-2026:
+  // 18 D 03:02–04:19 filled, the next 18 D blank; same for 38, 10 and 34, and
+  // 7030 next to a filled 12 — same site). Only a row with BOTH cells empty
+  // (never one carrying its own value, an implausible pre-fill or a yard row
+  // sent back to the GPS) and not annulled by the RAQ. Nearest kept row
+  // before it wins, else the nearest after it.
+  {
+    const runs = new Map<string, Work[]>();
+    for (const w of works) if (!w.empty) (runs.get(w.groupKey) ?? runs.set(w.groupKey, []).get(w.groupKey)!).push(w);
+    const blankCell = (w: Work, col: string) => String(w.out[col] ?? "").trim() === "";
+    for (const rs of runs.values()) {
+      if (rs.length < 2 || !rs.some((w) => w.kept)) continue;
+      for (const w of rs) {
+        if (w.kept || w.unkept || w.annulled || w.placeholderNote) continue;
+        if (!blankCell(w, cols.chegadaCol) || !blankCell(w, cols.saidaCol)) continue;
+        const before = rs.filter((x) => x.kept && x.idx < w.idx).pop();
+        const src = before ?? rs.find((x) => x.kept && x.idx > w.idx);
+        if (!src) continue;
+        w.out[cols.chegadaCol] = src.out[cols.chegadaCol];
+        w.out[cols.saidaCol] = src.out[cols.saidaCol];
+        w.kept = true;
+        w.conf = KEPT;
+        w.keptArrMs = src.keptArrMs;
+        w.keptDepMs = src.keptDepMs;
+        w.twinIdx = src.idx;
+      }
+    }
+  }
+
   // ----- build (ROTA, N_LOJA) store-groups, in sheet order -----
   // "kept" rows (both times already filled on input) are left out of grouping
   // entirely — no stop is claimed for them, no swap/typo logic touches them.
@@ -1208,10 +1301,33 @@ export function runMatch(args: RunMatchArgs): RunMatchResult {
   }
   const groups = [...groupMap.values()];
 
+  // Per route, the span of its kept rows (after the implausible / yard ones were
+  // sent back to the GPS) — widens a free-text CICLO's window below.
+  const keptSpanByRota = new Map<string, { lo: number; hi: number }>();
+  for (const w of works) {
+    if (!w.kept || !w.rota || w.keptArrMs == null) continue;
+    const dep = w.keptDepMs ?? w.keptArrMs;
+    const s = keptSpanByRota.get(w.rota);
+    if (!s) keptSpanByRota.set(w.rota, { lo: w.keptArrMs, hi: dep });
+    else {
+      s.lo = Math.min(s.lo, w.keptArrMs);
+      s.hi = Math.max(s.hi, dep);
+    }
+  }
+
   // Day-aware stop window per group: strict service day for same-day / free-text
   // CICLOs; only an explicit "…-1" / "…+1" reaches a neighbouring calendar day.
+  // A free-text route with kept rows outside the service day also reaches them
+  // ± KEPT_SPAN_PAD_MS (see freeTextKeptSpanMs).
   for (const g of groups) {
-    const { loMs, hiMs, depHiMs } = groupWindowMs(day, g.rawCiclo);
+    let { loMs, hiMs, depHiMs } = groupWindowMs(day, g.rawCiclo);
+    const span = keptSpanByRota.get(g.rota);
+    if (span && isFreeTextCiclo(g.rawCiclo)) {
+      const ext = clampKeptSpan(day, span.lo - KEPT_SPAN_PAD_MS, span.hi + KEPT_SPAN_PAD_MS);
+      loMs = Math.min(loMs, ext.loMs);
+      hiMs = Math.max(hiMs, ext.hiMs);
+      depHiMs = Math.max(depHiMs, hiMs);
+    }
     g.winLoMs = loMs;
     g.winHiMs = hiMs;
     g.winDepHiMs = depHiMs;
@@ -2911,6 +3027,7 @@ export function runMatch(args: RunMatchArgs): RunMatchResult {
   let ok = 0;
   let review = 0;
   let kept = 0;
+  let twin = 0;
   let passthrough = 0;
   let swap = 0;
   let swapOutOfWindow = 0;
@@ -2970,7 +3087,9 @@ export function runMatch(args: RunMatchArgs): RunMatchResult {
     // MATRICULA is left untouched. Only «Dia Serviço» + the two derived
     // columns are also written.
     if (w.kept) {
-      const raw = rawRecords?.[w.idx];
+      // a twin's cells are copies of its source row's: normalise from THAT
+      // row's raw values (an Excel serial typed by hand there)
+      const raw = rawRecords?.[w.twinIdx ?? w.idx];
       w.out[cols.chegadaCol] = normalizeDateTimeCell(
         String(w.out[cols.chegadaCol] ?? ""),
         raw?.[cols.chegadaCol],
@@ -2989,13 +3108,17 @@ export function runMatch(args: RunMatchArgs): RunMatchResult {
         if (/^\d{2}-\d{2}-\d{4} \d{2}:\d{2}$/.test(v)) w.out[c] = `${v}:00`;
       }
       w.out[CONFIANCA_COL] = KEPT;
-      w.out[REAL_COL] = "";
+      w.out[REAL_COL] =
+        w.twinIdx != null
+          ? "Vinha vazia: mesmas horas da linha preenchida da mesma loja, seguida na rota (= mesma paragem)."
+          : "";
       // Kept rows never go through grouping (no swap/typo logic touches
       // them), so there's no g.plate to inherit from — the row's own
       // resolved plate IS the planned one.
       w.out[VV_COL] = w.plate ?? "";
       if (warehouse) w.out[ARMAZEM_COL] = compareWarehouse(w).text;
       kept++;
+      if (w.twinIdx != null) twin++;
       continue;
     }
     // Always (re)write the two time columns so the output reflects only our
@@ -3156,6 +3279,7 @@ export function runMatch(args: RunMatchArgs): RunMatchResult {
       ok,
       review,
       kept,
+      twin,
       passthrough,
       swap,
       swapOutOfWindow,

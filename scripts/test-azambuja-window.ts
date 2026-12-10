@@ -24,6 +24,7 @@ import {
   stopInWindow,
   normalizeDateTimeCell,
   findRotaDayConflicts,
+  freeTextKeptSpanMs,
   resolveColumns,
   runMatch,
   REVIEW,
@@ -661,6 +662,108 @@ ok("unparseable -> unchanged", normalizeDateTimeCell("mais ou menos agora", "mai
   ok("kept row: Chegada re-rendered DD-MM-YYYY", r["Hora Chegada"] === "08-09-2026 00:12:00", r["Hora Chegada"]);
   ok("kept row: Saida re-rendered DD-MM-YYYY", r["Hora Saida"] === "08-09-2026 01:30:00", r["Hora Saida"]);
   ok("kept row: MATRICULA untouched", r["MATRICULA"] === "AA-11-BB");
+}
+
+// ---------------------------------------------------------------------------
+// «Gémeas» (ficheiro 09-12-2026): the same store listed twice in a row on a
+// route is ONE stop — a blank twin of a filled row takes its times.
+// ---------------------------------------------------------------------------
+console.log("== runMatch: blank twin of a kept row takes its times ==");
+{
+  const iso = (d: string, hhmm: string) => `2026-12-${d}T${hhmm}:00+00:00`; // December: Lisbon = UTC
+  const azHeader = ["ROTA", "N_LOJA", "NOME", "MATRICULA", "Hora Chegada", "Hora Saida", "CICLO", "TIPO"];
+  const mk = (rota: string, loja: string, tipo: string, ch = "", sa = ""): SheetRecord => ({
+    ROTA: rota, N_LOJA: loja, NOME: loja, MATRICULA: "20-TR-87", "Hora Chegada": ch, "Hora Saida": sa, CICLO: "Noturno", TIPO: tipo,
+  });
+  const records = [
+    mk("R-TW", "18", "D", "09-12-2026 03:02", "09-12-2026 04:19"), // 0 kept
+    mk("R-TW", "18", "D"), //                                         1 blank twin -> copies 0
+    mk("R-TW", "38", "D"), //                                         2 blank, not a twin -> GPS
+    mk("R-TW", "18", "D"), //                                         3 same code but NOT consecutive -> GPS
+    mk("R-TW2", "34", "D", "09-12-2026 07:05", ""), //                4 partial (only Chegada) -> untouched by twins
+    mk("R-TW2", "34", "D", "09-12-2026 07:05", "09-12-2026 07:41"), // 5 kept
+  ];
+  const stops: DayStop[] = [
+    { id: "s18", vehicleId: 9, plate: "20TR87", code: "18", arrivedAt: iso("09", "03:04"), departedAt: iso("09", "04:13") },
+    { id: "s38", vehicleId: 9, plate: "20TR87", code: "38", arrivedAt: iso("09", "04:35"), departedAt: iso("09", "05:00") },
+    { id: "s34", vehicleId: 9, plate: "20TR87", code: "34", arrivedAt: iso("09", "07:04"), departedAt: iso("09", "07:39") },
+  ];
+  const res = runMatch({
+    day: "2026-12-09", records, header: azHeader, cols: resolveColumns(azHeader), stops,
+    platesWithGps: new Set(["20TR87"]),
+    pingWindowByPlate: new Map([["20TR87", { min: Date.parse(iso("08", "20:00")), max: Date.parse(iso("09", "12:00")) }]]),
+  });
+  const r = res.rows;
+  ok("twin: blank 18 D takes the kept row's Chegada", r[1]["Hora Chegada"] === "09-12-2026 03:02:00", r[1]["Hora Chegada"]);
+  ok("twin: … and Saída", r[1]["Hora Saida"] === "09-12-2026 04:19:00", r[1]["Hora Saida"]);
+  ok("twin: Confiança = mantido, Real explains it",
+    String(r[1]["Confiança"]).includes("mantido") && /mesmas horas/i.test(String(r[1]["Real"])),
+    { conf: r[1]["Confiança"], real: r[1]["Real"] });
+  ok("twin: the kept source row itself is untouched", r[0]["Hora Chegada"] === "09-12-2026 03:02:00" && r[0]["Real"] === "");
+  ok("twin: a different store right after is still matched by GPS",
+    r[2]["Confiança"] === "OK" && String(r[2]["Hora Chegada"]).startsWith("09-12-2026 04:35"),
+    { conf: r[2]["Confiança"], ch: r[2]["Hora Chegada"] });
+  ok("twin: same code later in the route (not consecutive) is NOT a twin",
+    !/mesmas horas/i.test(String(r[3]["Real"])) && !String(r[3]["Confiança"]).includes("mantido"),
+    { conf: r[3]["Confiança"], real: r[3]["Real"] });
+  ok("twin: a row with its own (partial) value is never overwritten",
+    !/mesmas horas/i.test(String(r[4]["Real"])) && r[4]["Hora Saida"] !== "09-12-2026 07:41:00",
+    { ch: r[4]["Hora Chegada"], sa: r[4]["Hora Saida"], real: r[4]["Real"] });
+  ok("twin: summary counts it", res.summary.twin === 1 && res.summary.kept === 3, res.summary);
+}
+
+// ---------------------------------------------------------------------------
+// Free-text CICLO reaching its own kept rows (ficheiro 09-12-2026, ROTA
+// 186566951 «Partenariados»: 7003 C kept at 08/12 23:34, carga 08/12 23:00).
+// ---------------------------------------------------------------------------
+console.log("== runMatch: free-text CICLO window reaches the route's kept rows ==");
+{
+  const iso = (d: string, hhmm: string) => `2026-12-${d}T${hhmm}:00+00:00`;
+  const azHeader = ["ROTA", "N_LOJA", "NOME", "MATRICULA", "Hora Chegada", "Hora Saida", "CICLO", "TIPO"];
+  const mk = (loja: string, ciclo: string, ch = "", sa = ""): SheetRecord => ({
+    ROTA: "R-PART", N_LOJA: loja, NOME: loja, MATRICULA: "AB-81-BP", "Hora Chegada": ch, "Hora Saida": sa, CICLO: ciclo, TIPO: loja === "17" ? "D" : "C",
+  });
+  const stops: DayStop[] = [
+    { id: "s25", vehicleId: 5, plate: "AB81BP", code: "25", arrivedAt: iso("08", "22:20"), departedAt: iso("08", "22:50") },
+    { id: "s17", vehicleId: 5, plate: "AB81BP", code: "17", arrivedAt: iso("09", "04:27"), departedAt: iso("09", "07:35") },
+  ];
+  const run = (ciclo: string, withKept: boolean) =>
+    runMatch({
+      day: "2026-12-09",
+      records: [
+        mk("25", ciclo),
+        withKept ? mk("7003", ciclo, "08-12-2026 23:34", "09-12-2026 00:24") : mk("7003", ciclo),
+        mk("17", ciclo),
+      ],
+      header: azHeader, cols: resolveColumns(azHeader), stops,
+      platesWithGps: new Set(["AB81BP"]),
+      pingWindowByPlate: new Map([["AB81BP", { min: Date.parse(iso("08", "18:00")), max: Date.parse(iso("09", "12:00")) }]]),
+    }).rows;
+  const withKept = run("Partenariados", true);
+  ok("free text + kept row on the eve: the eve's 22:20 stop is now matched",
+    withKept[0]["Confiança"] === "OK" && String(withKept[0]["Hora Chegada"]).startsWith("08-12-2026 22:20"),
+    { conf: withKept[0]["Confiança"], ch: withKept[0]["Hora Chegada"], real: withKept[0]["Real"] });
+  ok("free text + kept row: in-day stop still OK", withKept[2]["Confiança"] === "OK");
+  const noKept = run("Partenariados", false);
+  ok("free text WITHOUT kept rows: still the strict day (eve's stop rejected)",
+    noKept[0]["Confiança"] !== "OK" || !String(noKept[0]["Hora Chegada"]).startsWith("08-12-2026"),
+    { conf: noKept[0]["Confiança"], ch: noKept[0]["Hora Chegada"] });
+  const sameDay = run("02:00 | 14:00", true);
+  ok("same-day HH:MM CICLO is NOT widened by kept rows",
+    sameDay[0]["Confiança"] !== "OK" || !String(sameDay[0]["Hora Chegada"]).startsWith("08-12-2026"),
+    { conf: sameDay[0]["Confiança"], ch: sameDay[0]["Hora Chegada"] });
+
+  // the route handler's stops query reaches it too
+  const span = freeTextKeptSpanMs(
+    "2026-12-09",
+    [mk("7003", "Partenariados", "08-12-2026 23:34", "09-12-2026 00:24"), mk("7003", "02:00 | 14:00", "07-12-2026 10:00", "07-12-2026 11:00")],
+    resolveColumns(azHeader),
+  );
+  ok("freeTextKeptSpanMs: kept 23:34 − 3h, only free-text rows",
+    span != null && span.loMs === Date.parse(iso("08", "20:34")) && span.hiMs === Date.parse(iso("09", "03:24")), span);
+  const far = freeTextKeptSpanMs("2026-12-09", [mk("7003", "Noturno", "01-12-2026 10:00", "01-12-2026 11:00")], resolveColumns(azHeader));
+  ok("freeTextKeptSpanMs: a wild kept date is capped at 12h before the day",
+    far != null && far.loMs === Date.parse(iso("08", "12:00")), far);
 }
 
 console.log(`\n${pass} passed, ${fail} failed, ${skip} skipped`);

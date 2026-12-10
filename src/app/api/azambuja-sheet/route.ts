@@ -7,6 +7,7 @@ import { coLocatedGroupsFromLocations, type DayStop } from "@/lib/sheet-match/co
 import {
   dedupeStops,
   findRotaDayConflicts,
+  freeTextKeptSpanMs,
   parseServiceDay,
   resolveColumns,
   resolveDay,
@@ -263,6 +264,14 @@ export async function POST(request: NextRequest) {
     cols.cicloCol ? records.map((r) => r[cols.cicloCol!]) : [],
   );
   let { loMs, hiMs } = ciclosWin;
+  // A free-text CICLO route ("Noturno", "Partenariados"…) also searches around
+  // its own hand-filled rows when they fall outside the service day (the
+  // matcher widens that route's window the same way — freeTextKeptSpanMs).
+  const keptSpan = freeTextKeptSpanMs(day, records, cols, recordsRaw);
+  if (keptSpan) {
+    loMs = Math.min(loMs, keptSpan.loMs);
+    hiMs = Math.max(hiMs, keptSpan.hiMs);
+  }
   // With a Plano de Cargas, also reach every planned time ± 4h (the matcher's
   // plan window) — same single query, just a slightly wider range.
   if (plan) {

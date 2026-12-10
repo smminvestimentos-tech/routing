@@ -11,6 +11,7 @@ type Summary = {
   ok: number;
   review: number;
   kept: number;
+  twin?: number;
   swap: number;
   swapOutOfWindow: number;
   plateTypo: number;
@@ -303,7 +304,11 @@ export function AzambujaSheetClient() {
                     ✅ Já preenchido (mantido):
                   </span>{" "}
                   {result.summary.kept} (linha veio com Chegada e Saída — passou
-                  intacta, sem matching)
+                  intacta, sem matching
+                  {result.summary.twin
+                    ? `; ${result.summary.twin} vinham vazias e herdaram as horas da linha preenchida da mesma loja, seguida na rota`
+                    : ""}
+                  )
                 </li>
               )}
               {result.summary.swap > 0 && (
@@ -440,7 +445,9 @@ export function AzambujaSheetClient() {
             mantidos (só re-formatados para <strong>DD-MM-AAAA HH:MM</strong>,
             para a folha ficar toda igual). Ficam{" "}
             <strong>✅ Já preenchido (mantido)</strong>, distinto de{" "}
-            <strong>OK</strong> (valor calculado por nós).
+            <strong>OK</strong> (valor calculado por nós). Se a mesma loja vem
+            repetida seguida na rota e uma das linhas vem preenchida, a outra
+            (vazia) fica com as mesmas horas — é a mesma paragem.
           </li>
           <li>
             As restantes linhas são agrupadas por <strong>(ROTA, N_LOJA)</strong>.
@@ -456,10 +463,12 @@ export function AzambujaSheetClient() {
             <code>-1</code> (começa na véspera, «20:00-1 | …») ou <code>+1</code>{" "}
             (acaba no dia seguinte, «… | 00:30+1») é que alarga a janela para
             esse dia vizinho (+3h de folga). Ciclos de mesmo dia («02:00 |
-            14:00») ou de texto livre («Crossdocking peixe», «Noturno») ficam
+            14:00») ou de texto livre («Noturno», «Partenariados») ficam
             presos ao dia da folha — uma paragem cuja chegada <em>ou</em> saída
             já seja do dia seguinte não é atribuída a essas linhas (fica em
-            Rever).
+            Rever). Exceção: numa rota de texto livre com linhas já preenchidas
+            fora do dia (por exemplo na véspera às 23:34), a janela alarga até
+            essas horas (±3h).
           </li>
           <li>
             Usa-se a <strong>MATRICULA</strong> já preenchida: para cada loja
