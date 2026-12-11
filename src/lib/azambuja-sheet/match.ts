@@ -169,6 +169,10 @@ export type MatchSummary = {
   total: number;
   /** rows linked to a Plano de Cargas line (0 when no plan was uploaded) */
   planRows: number;
+  /** rotas cuja matrícula veio do plano de cargas (nº GPS → matrícula) */
+  planPlateFixes?: number;
+  /** rotas em que o plano indica outra matrícula, sem prova GPS para trocar */
+  planPlateDisagree?: number;
   ok: number;
   review: number;
   /** rows that arrived with both times filled and were kept verbatim */
@@ -208,6 +212,11 @@ export type WarehouseSummary = {
 export type RunMatchArgs = {
   /** Plano de Cargas do mesmo dia (opcional, em memória) — ver plano.ts */
   plan?: readonly PlanLine[];
+  /**
+   * ROTA -> matrícula do plano de cargas (o nº GPS da coluna MATRICULA do
+   * plano, traduzido por fleet_gps_numbers). `plate` normalizada (sem hífenes).
+   */
+  planPlateByRota?: ReadonlyMap<string, { plate: string; gps: string }>;
   /** Relatório diário do armazém (opcional, em memória) — ver relatorio.ts */
   warehouse?: readonly WarehouseLine[];
   /** folha «RAQ» do mesmo relatório: lojas trocadas/anuladas pelo Auchan */
@@ -265,6 +274,12 @@ export type RunMatchResult = {
    * on a second pass). Empty when nothing is eligible — the common case.
    */
   pendingTrackitPlates: string[];
+  /**
+   * ROTA -> final plate of the route (after every plate fix) and how many of
+   * its delivery stores that plate's GPS stops cover. Lets the caller learn
+   * «nº GPS do plano → matrícula» from days where the GPS confirms the route.
+   */
+  routePlates: Map<string, { plate: string | null; hits: number; of: number }>;
 };
 
 // ---------------------------------------------------------------------------
@@ -1434,6 +1449,9 @@ export function runMatch(args: RunMatchArgs): RunMatchResult {
   // The yard rows then follow it too — a per-store swap can never resolve
   // 7001/7005/7003, where dozens of trucks stop every night.
   const routeSwaps = new Map<string, { from: string; to: string; n: number; of: number }>();
+  const planPlateFixes = new Map<string, { from: string | null; to: string; gps: string; n: number; of: number }>();
+  const planPlateDisagree = new Map<string, { sheet: string; plan: string; gps: string }>();
+  const routePlates: RunMatchResult["routePlates"] = new Map();
   {
     const platesStops = new Map<string, WStop[]>();
     for (const s of stops) if (s.plate) (platesStops.get(s.plate) ?? platesStops.set(s.plate, []).get(s.plate)!).push(s);
@@ -1467,13 +1485,36 @@ export function runMatch(args: RunMatchArgs): RunMatchResult {
       const p = rg.find((g) => g.plate)?.plate;
       if (p) plannedOf.set(rota, p);
     }
+    // ----- Matrícula do plano de cargas -----
+    // The plan carries the truck's GPS number (fleet_gps_numbers -> plate).
+    // Weaker than the warehouse report (it is the PLAN, not what loaded), so
+    // it only replaces the sheet's plate when the GPS backs it: the sheet has
+    // no plate ("n/a") or its plate stopped at none of the route's stores,
+    // and the plan's truck stopped at at least half of them. Otherwise a
+    // different plan plate is only flagged in «Real».
+    for (const [rota, rg] of routeMap) {
+      const pp = args.planPlateByRota?.get(rota);
+      const P = plannedOf.get(rota) ?? null;
+      if (!pp || pp.plate === P || whPlateFixes.has(rota) || whPlateByRota.has(rota)) continue;
+      const dels = delsOf(rota);
+      const nCodes = new Set(dels.map((d) => d.code)).size;
+      if (nCodes === 0) continue;
+      const hp = hits(pp.plate, dels);
+      if (hp >= Math.max(1, Math.ceil(nCodes / 2)) && (!P || hits(P, dels) === 0)) {
+        planPlateFixes.set(rota, { from: P, to: pp.plate, gps: pp.gps, n: hp, of: nCodes });
+        plannedOf.set(rota, pp.plate);
+        for (const g of rg) g.plate = pp.plate;
+      } else if (P) {
+        planPlateDisagree.set(rota, { sheet: P, plan: pp.plate, gps: pp.gps });
+      }
+    }
     for (const [rota, rg] of routeMap) {
       const P = plannedOf.get(rota);
       const dels = delsOf(rota);
       const nCodes = new Set(dels.map((d) => d.code)).size;
       // only a truck of ours that did something else that day; an unknown
       // plate is a typo case (findPlateTypo, Step 3)
-      if (!P || whPlateFixes.has(rota) || whPlateByRota.has(rota) || nCodes === 0 || !platesWithGps.has(P) || hits(P, dels) > 0) continue;
+      if (!P || planPlateFixes.has(rota) || whPlateFixes.has(rota) || whPlateByRota.has(rota) || nCodes === 0 || !platesWithGps.has(P) || hits(P, dels) > 0) continue;
       let best: string | null = null;
       let bestN = 0;
       let tie = false;
@@ -1496,6 +1537,16 @@ export function runMatch(args: RunMatchArgs): RunMatchResult {
       if (busy) continue;
       routeSwaps.set(rota, { from: P, to: best, n: bestN, of: nCodes });
       for (const g of rg) g.plate = best;
+    }
+    // final plate per route + GPS coverage, for learning nº GPS -> plate
+    for (const rota of routeMap.keys()) {
+      const P = routeSwaps.get(rota)?.to ?? plannedOf.get(rota) ?? null;
+      const dels = delsOf(rota);
+      routePlates.set(rota, {
+        plate: P,
+        hits: P ? hits(P, dels) : 0,
+        of: new Set(dels.map((d) => d.code)).size,
+      });
     }
   }
 
@@ -3179,6 +3230,21 @@ export function runMatch(args: RunMatchArgs): RunMatchResult {
         `Matrícula corrigida pelo relatório do armazém: ${wf.to} (folha: ${wf.from ?? "sem matrícula"}).` +
         (w.real ? ` ${w.real}` : "");
     }
+    const pf = planPlateFixes.get(w.rota);
+    if (pf) {
+      if (cols.plateCol) w.out[cols.plateCol] = dashPlate(pf.to);
+      w.out[VV_COL] = pf.from ?? "";
+      w.real =
+        `Matrícula do plano de cargas: ${dashPlate(pf.to)} (nº ${pf.gps}; folha: ${pf.from ? dashPlate(pf.from) : "sem matrícula"}) — ` +
+        `esteve em ${pf.n}/${pf.of} lojas da rota.` +
+        (w.real ? ` ${w.real}` : "");
+    }
+    const pd = planPlateDisagree.get(w.rota);
+    if (pd && !rs && !wf) {
+      w.real =
+        (w.real ? `${w.real} ` : "") +
+        `Plano de cargas indica ${dashPlate(pd.plan)} (nº ${pd.gps}), a folha tem ${dashPlate(pd.sheet)} — confirmar.`;
+    }
     if (warehouse) {
       const cmp = compareWarehouse(w);
       w.out[ARMAZEM_COL] = cmp.text;
@@ -3275,6 +3341,9 @@ export function runMatch(args: RunMatchArgs): RunMatchResult {
     header: outHeader,
     summary: {
       planRows: planMatched,
+      ...(args.planPlateByRota
+        ? { planPlateFixes: planPlateFixes.size, planPlateDisagree: planPlateDisagree.size }
+        : {}),
       total: ok + review + kept + swap + swapOutOfWindow + plateTypo + trackitFallback,
       ok,
       review,
@@ -3300,5 +3369,6 @@ export function runMatch(args: RunMatchArgs): RunMatchResult {
         : {}),
     },
     pendingTrackitPlates: [...pendingTrackitPlates],
+    routePlates,
   };
 }

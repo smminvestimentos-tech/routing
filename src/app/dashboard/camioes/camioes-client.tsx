@@ -260,9 +260,12 @@ function TruckPanel({
 export function CamioesClient({
   trucks,
   loadError,
+  children,
 }: {
   trucks: FleetTruck[];
   loadError: string | null;
+  /** extra sections below the trucks table (nº móvel → matrícula) */
+  children?: ReactNode;
 }) {
   const router = useRouter();
   const search = useDebouncedSearch();
@@ -355,6 +358,8 @@ export function CamioesClient({
           />
         )}
       </section>
+
+      {children}
 
       {panel && (
         <TruckPanel

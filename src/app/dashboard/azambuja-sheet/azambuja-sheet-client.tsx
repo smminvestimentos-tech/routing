@@ -20,6 +20,14 @@ type Summary = {
   routesOk: number;
   dayStops: number;
   warehouse?: { linked: number; plateFixes: number; agree: number; disagree: number; blank: number };
+  planPlateFixes?: number;
+  planPlateDisagree?: number;
+  planGps?: {
+    routes: number;
+    translated: number;
+    tableMissing: boolean;
+    learned: { gps_number: string; plate: string }[];
+  };
 };
 
 type Result = {
@@ -354,6 +362,32 @@ export function AzambujaSheetClient() {
                   {result.summary.warehouse.agree} batem com a carga real,{" "}
                   {result.summary.warehouse.disagree} não batem (Rever),{" "}
                   {result.summary.warehouse.blank} sem visita GPS
+                </li>
+              )}
+              {result.summary.planGps && result.summary.planGps.routes > 0 && (
+                <li>
+                  <span className="font-medium">🚚 Matrícula do plano:</span>{" "}
+                  {result.summary.planGps.tableMissing ? (
+                    <>
+                      tabela «nº móvel → matrícula» ainda não existe — aplica a
+                      migração 0047 e importa-a em{" "}
+                      <Link href="/dashboard/camioes" className="underline">
+                        Camiões
+                      </Link>
+                      .
+                    </>
+                  ) : (
+                    <>
+                      {result.summary.planGps.translated}/{result.summary.planGps.routes} nº móveis
+                      traduzidos · {result.summary.planPlateFixes ?? 0} rotas com a matrícula do
+                      plano · {result.summary.planPlateDisagree ?? 0} com matrícula diferente
+                      (aviso em Real)
+                      {result.summary.planGps.learned.length > 0 &&
+                        ` · aprendidos: ${result.summary.planGps.learned
+                          .map((l) => `${l.gps_number} → ${l.plate}`)
+                          .join(", ")}`}
+                    </>
+                  )}
                 </li>
               )}
               <li className="text-black/50 dark:text-white/50">

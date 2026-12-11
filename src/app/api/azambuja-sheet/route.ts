@@ -5,6 +5,7 @@ import { fetchAllRows } from "@/lib/supabase/paginate";
 import { normalizePlate } from "@/lib/fleet/validate";
 import { coLocatedGroupsFromLocations, type DayStop } from "@/lib/sheet-match/common";
 import {
+  dashPlate,
   dedupeStops,
   findRotaDayConflicts,
   freeTextKeptSpanMs,
@@ -18,6 +19,7 @@ import {
 } from "@/lib/azambuja-sheet/match";
 import { buildSheetWorkbook } from "@/lib/sheet-match/xlsx-out";
 import { parsePlanoCargas, type PlanLine } from "@/lib/azambuja-sheet/plano";
+import { learnGpsPairs, planGpsByRota } from "@/lib/azambuja-sheet/plan-plates";
 import { parseRelatorioDiario, relatorioOverlap, type StoreChange, type WarehouseLine } from "@/lib/azambuja-sheet/relatorio";
 import {
   formatTrackitDate,
@@ -498,6 +500,33 @@ export async function POST(request: NextRequest) {
     }
   }
 
+  // Matrícula do plano: the plan's MATRICULA column is the truck's GPS number;
+  // fleet_gps_numbers (0047) translates it. A missing table (migration not
+  // applied yet) just means no plan plates — never an error for the upload.
+  const gpsByRota = plan ? planGpsByRota(plan) : new Map<string, string>();
+  let planPlateByRota: Map<string, { plate: string; gps: string }> | undefined;
+  const knownGps = new Set<string>();
+  let gpsTableOk = false;
+  if (gpsByRota.size > 0) {
+    const { data, error } = await supabase
+      .from("fleet_gps_numbers")
+      .select("gps_number, plate")
+      .in("gps_number", [...new Set(gpsByRota.values())]);
+    if (!error) {
+      gpsTableOk = true;
+      const plateOf = new Map<string, string>();
+      for (const r of data ?? []) {
+        knownGps.add(r.gps_number);
+        plateOf.set(r.gps_number, normalizePlate(r.plate));
+      }
+      planPlateByRota = new Map();
+      for (const [rota, gps] of gpsByRota) {
+        const plate = plateOf.get(gps);
+        if (plate) planPlateByRota.set(rota, { plate, gps });
+      }
+    }
+  }
+
   // Pass 1: exactly today's matching, no I/O. If nothing is eligible for the
   // TRACKiT fallback (the common case), this is the final result — zero extra
   // cost. `stops` here is passed fresh each call and never mutated by
@@ -518,6 +547,7 @@ export async function POST(request: NextRequest) {
     codeTypes,
     codeCoords,
     plan,
+    planPlateByRota,
     warehouse,
     storeChanges,
   };
@@ -556,6 +586,21 @@ export async function POST(request: NextRequest) {
 
   const { rows, header: outHeader, summary } = matched;
 
+  // Learn «nº GPS -> matrícula» for plan numbers the table didn't know, when
+  // the GPS confirms the route's truck. Never overwrites an existing row.
+  let gpsLearned: { gps_number: string; plate: string }[] = [];
+  if (gpsTableOk) {
+    const pairs = learnGpsPairs(gpsByRota, matched.routePlates, knownGps);
+    if (pairs.length > 0) {
+      const now = new Date().toISOString();
+      const { error } = await supabase.from("fleet_gps_numbers").upsert(
+        pairs.map((p) => ({ gps_number: p.gps_number, plate: dashPlate(p.plate), source: "aprendido", updated_at: now })),
+        { onConflict: "gps_number", ignoreDuplicates: true },
+      );
+      if (!error) gpsLearned = pairs.map((p) => ({ ...p, plate: dashPlate(p.plate) }));
+    }
+  }
+
   // Keep the transporter's original sheet name when it's a valid one (it
   // usually encodes the day, "route-806-YYYYMMDD…") — Excel rejects names over
   // 31 chars or with []:*?/\, and needs something non-empty.
@@ -584,6 +629,16 @@ export async function POST(request: NextRequest) {
     summary: {
       ...summary,
       dayStops: stops.length,
+      ...(plan
+        ? {
+            planGps: {
+              routes: gpsByRota.size,
+              translated: planPlateByRota?.size ?? 0,
+              tableMissing: gpsByRota.size > 0 && !gpsTableOk,
+              learned: gpsLearned,
+            },
+          }
+        : {}),
     },
     ...(trackitDiagnostics ? { trackitFallback: trackitDiagnostics } : {}),
     ...(relatorioInfo ? { relatorio: relatorioInfo } : {}),

@@ -9,6 +9,8 @@ import * as XLSX from "xlsx";
 import { existsSync, readFileSync } from "node:fs";
 import { parsePlanoCargas, parsePlanTime, type PlanLine } from "@/lib/azambuja-sheet/plano";
 import { resolveColumns, runMatch, REVIEW, type DayStop, type SheetRecord } from "@/lib/azambuja-sheet/match";
+import { learnGpsPairs, planGpsByRota } from "@/lib/azambuja-sheet/plan-plates";
+import { normalizeGpsNumber, normalizeGpsPlate, parseGpsWorkbook } from "@/lib/fleet/gps-numbers";
 
 let pass = 0;
 let fail = 0;
@@ -168,6 +170,83 @@ const t = (r: SheetRecord) => `${String(r["Hora Chegada"]).slice(11, 16)}-${Stri
   ok("toque + paragem sem código junto ao 7001 -> OK 00:37-00:55", r.rows[0]["Confiança"] === "OK" && t(r.rows[0]) === "00:37-00:55", [t(r.rows[0]), r.rows[0]["Real"]]);
   const r2 = runC(recs, mk(near7005), plan);
   ok("paragem sem código junto ao 7005 conta para o 7001 (docas 54-59 partilhadas) -> OK 00:37-00:55", r2.rows[0]["Confiança"] === "OK" && t(r2.rows[0]) === "00:37-00:55", [t(r2.rows[0]), r2.rows[0]["Real"]]);
+}
+
+// 7. Matrícula do plano (nº GPS -> matrícula, fleet_gps_numbers).
+{
+  const B = "BB77EX";
+  const stB = (code: string, a: string, d: string): DayStop => ({ id: `b${sid++}`, vehicleId: 2, plate: B, code, arrivedAt: Z(a), departedAt: Z(d) });
+  const runP = (records: SheetRecord[], stops: DayStop[], planPlate?: string) =>
+    runMatch({
+      day: "2026-11-07", records, header, cols, stops,
+      platesWithGps: new Set(["AD49DH", B]), pingWindowByPlate: new Map(),
+      planPlateByRota: planPlate ? new Map([["R7", { plate: planPlate, gps: "6546" }]]) : undefined,
+    });
+  const recs = (plate: string) => [
+    { ...row("R7", "18", "D"), MATRICULA: plate },
+    { ...row("R7", "23", "D"), MATRICULA: plate },
+  ];
+  const stops = [stB("18", "09:30", "10:00"), stB("23", "11:00", "11:30")];
+
+  const na = runP(recs("n/a"), stops, B);
+  ok("folha n/a + plano BB-77-EX com GPS nas lojas -> preenche", na.rows[0]["Confiança"] === "OK" && t(na.rows[0]) === "09:30-10:00" && t(na.rows[1]) === "11:00-11:30", [t(na.rows[0]), na.rows[0]["Real"]]);
+  ok("…matrícula escrita BB-77-EX e explicada no Real", na.rows[0]["MATRICULA"] === "BB-77-EX" && /Matrícula do plano de cargas: BB-77-EX \(nº 6546; folha: sem matrícula\)/.test(String(na.rows[0]["Real"])), [na.rows[0]["MATRICULA"], na.rows[0]["Real"]]);
+  ok("…resumo conta 1 rota", na.summary.planPlateFixes === 1 && na.summary.planPlateDisagree === 0, na.summary);
+  ok("…routePlates confirma a rota (2/2)", na.routePlates.get("R7")?.plate === B && na.routePlates.get("R7")?.hits === 2, na.routePlates.get("R7"));
+
+  const noPlan = runP(recs("n/a"), stops);
+  ok("sem plano: a mesma rota n/a fica sem horas", noPlan.rows[0]["Hora Chegada"] === "", noPlan.rows[0]);
+
+  const wrong = runP(recs("AD-49-DH"), stops, B);
+  ok("folha AD-49-DH sem paragens, plano com paragens -> troca para o plano", wrong.rows[0]["MATRICULA"] === "BB-77-EX" && t(wrong.rows[0]) === "09:30-10:00", [wrong.rows[0]["MATRICULA"], wrong.rows[0]["Real"]]);
+
+  const both = runP(recs("AD-49-DH"), [...stops, st("18", "09:30", "10:00"), st("23", "11:00", "11:30")], B);
+  ok("as duas com paragens -> fica a da folha, aviso no Real", both.rows[0]["MATRICULA"] === "AD-49-DH" && /Plano de cargas indica BB-77-EX \(nº 6546\), a folha tem AD-49-DH/.test(String(both.rows[0]["Real"])) && both.summary.planPlateDisagree === 1, [both.rows[0]["MATRICULA"], both.rows[0]["Real"]]);
+
+  const noGps = runP(recs("n/a"), [], B);
+  ok("plano sem paragens GPS da viatura -> não inventa", noGps.rows[0]["Hora Chegada"] === "" && noGps.summary.planPlateFixes === 0, noGps.rows[0]);
+
+  const same = runP(recs("BB-77-EX"), stops, B);
+  ok("plano = folha -> nada a assinalar", !/plano de cargas/i.test(String(same.rows[0]["Real"])) && same.summary.planPlateFixes === 0 && same.summary.planPlateDisagree === 0, same.rows[0]["Real"]);
+}
+
+// 8. planGpsByRota / learnGpsPairs / import helpers
+{
+  const lines: PlanLine[] = [
+    { ...pl("A", 2, "18", "09:00", 0, "D"), frota: "" },
+    { ...pl("A", 1, "7001", "08:00", 30), frota: "6546" },
+    { ...pl("B", 1, "7001", "08:00", 30), frota: "1181.0" },
+    { ...pl("C", 1, "7001", "08:00", 30), frota: "n/a" },
+  ];
+  const g = planGpsByRota(lines);
+  ok("planGpsByRota: nº da 1.ª linha, normalizado, ignora n/a", g.get("A") === "6546" && g.get("B") === "1181" && !g.has("C"), [...g]);
+  const rp = new Map([
+    ["A", { plate: "BB77EX", hits: 2, of: 3 }],
+    ["B", { plate: "AN38VF", hits: 0, of: 2 }],
+  ]);
+  ok("learnGpsPairs: aprende só com prova GPS (≥ metade) e nº desconhecido",
+    JSON.stringify(learnGpsPairs(g, rp, new Set())) === JSON.stringify([{ gps_number: "6546", plate: "BB77EX" }]) &&
+    learnGpsPairs(g, rp, new Set(["6546"])).length === 0);
+  const g2 = new Map([["A", "6546"], ["D", "6546"]]);
+  const rp2 = new Map([["A", { plate: "BB77EX", hits: 1, of: 1 }], ["D", { plate: "CF44FS", hits: 1, of: 1 }]]);
+  ok("learnGpsPairs: nº com duas matrículas no mesmo dia -> não aprende", learnGpsPairs(g2, rp2, new Set()).length === 0);
+  ok("normalizeGpsNumber / Plate", normalizeGpsNumber(6546) === "6546" && normalizeGpsNumber("L-188186") === null &&
+    normalizeGpsPlate("41 xr-50") === "41-XR-50" && normalizeGpsPlate("L-188186") === null && normalizeGpsPlate("123456") === null);
+
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([
+    ["Nome", "Móvel", "Matricula", "Galera", "2º Matricula", "GPS", "2º GPS"],
+    ["D01", 71444, "76-RL-53", "L-188186", null, 1446, null],
+    ["D04", 76211, "41-XR-50", "L-193670", "46-GA-29", 6211, 1003],
+    ["D05", 76000, "AA-11-BB", null, null, 7777, null],
+    ["D06", 76001, "AA-22-BB", null, null, 7777, null],
+  ]), "CÉREBRO");
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([["Nº Móvel", "Matrícula"], [6546, "bb77ex"]]), "Simples");
+  const imp = parseGpsWorkbook(wb);
+  const m = "error" in imp ? new Map() : new Map(imp.entries.map((e) => [e.gps_number, e.plate]));
+  ok("import: GPS (não o Móvel do motorista), 2.º GPS ↔ 2.ª matrícula, tabela simples",
+    m.get("1446") === "76-RL-53" && m.get("6211") === "41-XR-50" && m.get("1003") === "46-GA-29" && m.get("6546") === "BB-77-EX" && !m.has("1444") && !m.has("71444"), [...m]);
+  ok("import: nº com duas matrículas -> conflito, não importado", !("error" in imp) && imp.conflicts.length === 1 && imp.conflicts[0].gps_number === "7777" && !m.has("7777"), imp);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
