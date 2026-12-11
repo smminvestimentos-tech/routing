@@ -54,3 +54,45 @@ export async function fetchAllRows<T>(
 
   return { data: head.concat(...chunks), error: null };
 }
+
+/**
+ * Same result as fetchAllRows, without the `count: "exact"` round trip. Use it
+ * for views that are expensive to compute — there a count is a whole extra
+ * evaluation of the view, run BEFORE the pages. Asks for the first page alone
+ * (most date-filtered reads fit in it: one query, as before); only when it
+ * comes back full does it ask for the next `concurrency` pages at once, and
+ * keeps going while every page is full. A batch may ask for a few empty pages
+ * past the end; those come back fast.
+ */
+export async function fetchAllRowsParallel<T>(
+  page: (from: number, to: number) => PromiseLike<PageResult<T>>,
+  opts: { pageSize?: number; concurrency?: number; hardCap?: number } = {},
+): Promise<{ data: T[]; error: string | null }> {
+  const pageSize = opts.pageSize ?? 1000;
+  const concurrency = opts.concurrency ?? 4;
+  const hardCap = opts.hardCap ?? 500_000;
+
+  const first = await page(0, pageSize - 1);
+  if (first.error) return { data: [], error: first.error.message };
+  const out: T[] = [...(first.data ?? [])];
+  if (out.length < pageSize) return { data: out, error: null };
+
+  for (let start = pageSize; start < hardCap; start += pageSize * concurrency) {
+    const starts: number[] = [];
+    for (let i = 0; i < concurrency && start + i * pageSize < hardCap; i++) {
+      starts.push(start + i * pageSize);
+    }
+    const results = await Promise.all(
+      starts.map((s) => page(s, s + pageSize - 1)),
+    );
+    for (const r of results) {
+      if (r.error) return { data: out, error: r.error.message };
+      const rows = r.data ?? [];
+      out.push(...rows);
+      if (rows.length < pageSize) {
+        return { data: out.slice(0, hardCap), error: null };
+      }
+    }
+  }
+  return { data: out.slice(0, hardCap), error: null };
+}

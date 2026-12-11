@@ -19,6 +19,12 @@ import {
   type StopRow,
 } from "./_server";
 import { DEFAULT_MARGIN_PERCENT } from "@/lib/margins";
+import {
+  fetchTrips,
+  fetchClosedStops,
+  fetchDwellStats,
+  fetchRouteEstimates,
+} from "./_queries";
 
 export type HubExportData = {
   trips: Trip[];
@@ -47,17 +53,7 @@ export async function loadHubExportData(): Promise<HubExportData> {
     settingsRes,
     platesRes,
   ] = await Promise.all([
-    supabase
-      .from("v_recent_trips")
-      .select(
-        "vehicle_id, vehicle_plate, origin_name, destination_name, origin_code, destination_code, departed_at, arrived_at, travel_seconds, leg_km, destination_duration_minutes",
-      )
-      .not("origin_location_id", "is", null)
-      .not("destination_location_id", "is", null)
-      .gte("arrived_at", fromISO)
-      .lt("arrived_at", toISO)
-      .order("arrived_at", { ascending: false })
-      .limit(2000),
+    fetchTrips<Trip>(supabase, fromISO, toISO),
     supabase
       .from("v_location_pair_matrix")
       .select(
@@ -65,30 +61,9 @@ export async function loadHubExportData(): Promise<HubExportData> {
       )
       .order("trip_count", { ascending: false })
       .limit(500),
-    supabase
-      .from("stops")
-      .select(
-        "id, vehicle_id, arrived_at, departed_at, duration_minutes, ping_count, stop_kind, location:locations(code, name, type)",
-      )
-      .eq("status", "closed")
-      .gte("arrived_at", fromISO)
-      .lt("arrived_at", toISO)
-      .order("arrived_at", { ascending: false })
-      .limit(3000),
-    supabase
-      .from("v_location_dwell_stats")
-      .select(
-        "location_id, location_code, location_name, location_type, stop_kind, stop_count, avg_duration_minutes, median_duration_minutes, min_duration_minutes, max_duration_minutes",
-      )
-      .order("stop_count", { ascending: false })
-      .limit(1000),
-    supabase
-      .from("v_route_estimates")
-      .select(
-        "origin_location_id, destination_location_id, origin_code, origin_name, destination_code, destination_name, trip_count, avg_travel_minutes, origin_load_minutes, destination_load_minutes",
-      )
-      .order("trip_count", { ascending: false })
-      .limit(2000),
+    fetchClosedStops(supabase, fromISO, toISO),
+    fetchDwellStats<DwellStatRow>(supabase),
+    fetchRouteEstimates<RouteEstimateRow>(supabase),
     supabase
       .from("route_margins")
       .select("origin_location_id, destination_location_id, margin_percent"),
@@ -110,7 +85,7 @@ export async function loadHubExportData(): Promise<HubExportData> {
   }
 
   // Same sanity cut as /dashboard/trajetos so the export matches the page.
-  const trips = ((tripsRes.data ?? []) as Trip[]).filter(
+  const trips = tripsRes.data.filter(
     (t) =>
       t.travel_seconds == null ||
       t.travel_seconds <= MAX_PLAUSIBLE_TRAVEL_SECONDS,
@@ -120,19 +95,19 @@ export async function loadHubExportData(): Promise<HubExportData> {
     trips,
     matrix: (matrixRes.data ?? []) as MatrixRow[],
     stops: flattenStops(stopsRes.data, plateByVehicle),
-    dwellStats: (dwellRes.data ?? []) as DwellStatRow[],
-    routes: (routesRes.data ?? []) as RouteEstimateRow[],
+    dwellStats: dwellRes.data,
+    routes: routesRes.data,
     routeOverrides,
     defaultMargin:
       settingsRes.data?.default_margin_percent != null
         ? Number(settingsRes.data.default_margin_percent)
         : DEFAULT_MARGIN_PERCENT,
     anyError:
-      tripsRes.error?.message ??
+      tripsRes.error ??
       matrixRes.error?.message ??
-      stopsRes.error?.message ??
-      dwellRes.error?.message ??
-      routesRes.error?.message ??
+      stopsRes.error ??
+      dwellRes.error ??
+      routesRes.error ??
       null,
   };
 }
