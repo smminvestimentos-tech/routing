@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useState } from "react";
 import { Route, Table2, MapPin, Compass } from "lucide-react";
 import {
   Notice,
@@ -9,29 +10,19 @@ import {
   todayStamp,
   exportWorkbook,
 } from "./_shared";
-import type { StopRow } from "./_server";
-import {
-  tripsToExportRows,
-  TRIP_HEADERS,
-  type Trip,
-} from "./trajetos/trajetos-client";
-import {
-  matrixToExportRows,
-  MATRIX_HEADERS,
-  type MatrixRow,
-} from "./matriz/matriz-client";
+import { loadHubExportData } from "./hub-export-action";
+import { tripsToExportRows, TRIP_HEADERS } from "./trajetos/trajetos-client";
+import { matrixToExportRows, MATRIX_HEADERS } from "./matriz/matriz-client";
 import {
   stopsToExportRows,
   STOP_HEADERS,
   dwellStatsToExportRows,
   DWELL_STAT_HEADERS,
-  type DwellStatRow,
 } from "./paragens/paragens-client";
 import {
   computeRoutes,
   rotasToExportRows,
   ROTA_HEADERS,
-  type RouteEstimateRow,
 } from "./rotas/rotas-client";
 
 const CARDS = [
@@ -125,59 +116,56 @@ function HeaderScene() {
   );
 }
 
-export function DashboardHubClient({
-  trips,
-  matrix,
-  stops,
-  dwellStats,
-  routes,
-  routeOverrides,
-  defaultMargin,
-  anyError,
-}: {
-  trips: Trip[];
-  matrix: MatrixRow[];
-  stops: StopRow[];
-  dwellStats: DwellStatRow[];
-  routes: RouteEstimateRow[];
-  routeOverrides: Record<string, number>;
-  defaultMargin: number;
-  anyError: string | null;
-}) {
+export function DashboardHubClient() {
+  const [busy, setBusy] = useState(false);
+  const [anyError, setAnyError] = useState<string | null>(null);
+
   // "Exportar tudo" — one workbook, one sheet per section, at today's range.
-  const exportAll = () =>
-    exportWorkbook(
-      [
-        {
-          name: "Trajetos",
-          rows: tripsToExportRows(trips),
-          headers: TRIP_HEADERS,
-        },
-        {
-          name: "Matriz",
-          rows: matrixToExportRows(matrix),
-          headers: MATRIX_HEADERS,
-        },
-        {
-          name: "Paragens",
-          rows: stopsToExportRows(stops),
-          headers: STOP_HEADERS,
-        },
-        {
-          name: "Tempo por local",
-          rows: dwellStatsToExportRows(dwellStats),
-          headers: DWELL_STAT_HEADERS,
-        },
-        {
-          name: "Rotas",
-          rows: rotasToExportRows(
-            computeRoutes(routes, routeOverrides, defaultMargin),
-          ),
-          headers: ROTA_HEADERS,
-        },
-      ],
-      `dashboard-completo-${todayStamp()}.xlsx`,
-    );
+  // The data is fetched only now (it used to load on every open of the hub).
+  const exportAll = async () => {
+    setBusy(true);
+    setAnyError(null);
+    try {
+      const d = await loadHubExportData();
+      if (d.anyError) setAnyError(d.anyError);
+      await exportWorkbook(
+        [
+          {
+            name: "Trajetos",
+            rows: tripsToExportRows(d.trips),
+            headers: TRIP_HEADERS,
+          },
+          {
+            name: "Matriz",
+            rows: matrixToExportRows(d.matrix),
+            headers: MATRIX_HEADERS,
+          },
+          {
+            name: "Paragens",
+            rows: stopsToExportRows(d.stops),
+            headers: STOP_HEADERS,
+          },
+          {
+            name: "Tempo por local",
+            rows: dwellStatsToExportRows(d.dwellStats),
+            headers: DWELL_STAT_HEADERS,
+          },
+          {
+            name: "Rotas",
+            rows: rotasToExportRows(
+              computeRoutes(d.routes, d.routeOverrides, d.defaultMargin),
+            ),
+            headers: ROTA_HEADERS,
+          },
+        ],
+        `dashboard-completo-${todayStamp()}.xlsx`,
+      );
+    } catch (e) {
+      setAnyError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
     <main className="mx-auto w-full max-w-4xl px-4 py-8 sm:px-6">
@@ -214,8 +202,8 @@ export function DashboardHubClient({
             <Link href="/dashboard/azambuja-sheet" className={chipClass}>
               Folha Azambuja
             </Link>
-            <ExportButton onClick={() => void exportAll()}>
-              Exportar tudo
+            <ExportButton onClick={() => void exportAll()} disabled={busy}>
+              {busy ? "A preparar…" : "Exportar tudo"}
             </ExportButton>
           </div>
         </header>
