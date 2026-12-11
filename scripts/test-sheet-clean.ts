@@ -14,7 +14,7 @@
 import ExcelJS from "exceljs";
 import { readFileSync } from "node:fs";
 import { buildSheetWorkbook, TECH_COLS, FILL_HEADER } from "@/lib/sheet-match/xlsx-out";
-import { buildCleanWorkbook, cleanFilename, isDroppedColumn } from "@/lib/sheet-match/xlsx-clean";
+import { buildCleanWorkbook, cleanFilename, isDroppedColumn, toRealValue, HIDDEN_ON_SEND } from "@/lib/sheet-match/xlsx-clean";
 import { CONFIANCA_COL, REAL_COL, REVIEW, SWAP, VV_COL, type SheetRecord } from "@/lib/sheet-match/common";
 
 let passed = 0;
@@ -80,7 +80,7 @@ async function synthetic() {
   ws.getCell(4, col("Hora Chegada")).value = typed;
   ws.getCell(4, col("Hora Saida")).value = typedOut;
   ws.getCell(5, col("MATRICULA")).value = "EE-33-FF";
-  ws.getColumn(col("Hora Executar")).hidden = true;
+  ws.getColumn(col("Centro Custo")).hidden = true;
   const reviewed = Buffer.from(await wb.xlsx.writeBuffer());
 
   const { fileBase64, sheetName, summary } = await buildCleanWorkbook(reviewed);
@@ -103,10 +103,16 @@ async function synthetic() {
   // exceljs strips the "\" escapes when READING a format back, so compare
   // unescaped here; the bytes on disk carry "dd\-mm\-yyyy" (checked with openpyxl).
   ok("…with the dd-mm-yyyy hh:mm:ss format", String(out.getCell(3, ci).numFmt).replace(/\\/g, "") === "dd-mm-yyyy hh:mm:ss", out.getCell(3, ci).numFmt);
-  ok("text times kept verbatim", out.getCell(2, ci).value === "08-12-2026 21:00:00" && out.getCell(2, si).value === "08-12-2026 21:30:00");
+  const t2 = out.getCell(2, ci).value;
+  const s2 = out.getCell(2, si).value;
+  ok("text times become real dates (same clock time)", t2 instanceof Date && t2.getTime() === Date.UTC(2026, 11, 8, 21, 0, 0) && s2 instanceof Date && s2.getTime() === Date.UTC(2026, 11, 8, 21, 30, 0), { t2, s2 });
+  ok("…with the dd-mm-yyyy hh:mm:ss format too", String(out.getCell(2, ci).numFmt).replace(/\\/g, "") === "dd-mm-yyyy hh:mm:ss", out.getCell(2, ci).numFmt);
+  const di = oh.indexOf("N_Dedicado") + 1;
+  ok("numbers stored as text become numbers", out.getCell(2, 1).value === 100 && out.getCell(2, 2).value === 7001 && out.getCell(2, di).value === 6, [out.getCell(2, 1).value, out.getCell(2, 2).value, out.getCell(2, di).value]);
+  ok("real text stays text", out.getCell(2, 4).value === "AA-11-BB" && out.getCell(2, oh.indexOf("Centro Custo") + 1).value === "F");
   ok("manual plate fix kept", out.getCell(5, 4).value === "EE-33-FF", out.getCell(5, 4).value);
-  ok("admin's hidden column stays hidden", out.getColumn(oh.indexOf("Hora Executar") + 1).hidden === true);
-  ok("no other hidden column", oh.every((n, i) => n === "Hora Executar" || !out.getColumn(i + 1).hidden));
+  ok("Hora Executar hidden (send list)", out.getColumn(oh.indexOf("Hora Executar") + 1).hidden === true && summary.hiddenColumns.join() === "Hora Executar", summary.hiddenColumns);
+  ok("only the send list is hidden (admin's own hide on Centro Custo ignored)", oh.every((n, i) => n === "Hora Executar" || !out.getColumn(i + 1).hidden));
   const hf = out.getCell(1, 1).fill as { fgColor?: { argb?: string } };
   ok("header FFC000 + bold", hf?.fgColor?.argb === FILL_HEADER && out.getCell(1, 1).font?.bold === true);
   ok("no fill on data cells", [2, 3, 4, 5, 6].every((r) => oh.every((_, c) => !(out.getCell(r, c + 1).fill as { fgColor?: unknown } | undefined)?.fgColor)));
@@ -132,6 +138,11 @@ async function synthetic() {
   ok("filename from sheet name", cleanFilename("route-806-20261209204815-1", "x.xlsx") === "Ficheiro Horários TFS 09-12-2026.xlsx");
   ok("filename from upload name", cleanFilename("Folha", "azambuja-2026-12-09-conferido.xlsx") === "Ficheiro Horários TFS 09-12-2026.xlsx");
   ok("filename fallback", cleanFilename("Folha", "revisto.xlsx") === "revisto (envio).xlsx");
+  ok("toRealValue cases",
+    toRealValue("186563525") === 186563525 && toRealValue("0123") === "0123" && toRealValue("A605") === "A605" &&
+    toRealValue("DUP20_6") === "DUP20_6" && toRealValue("20:00-1 | 08:00") === "20:00-1 | 08:00" &&
+    toRealValue("31-02-2026 10:00:00") === "31-02-2026 10:00:00" && toRealValue("1,5") === 1.5 &&
+    (toRealValue("09/12/2026 05:07") as Date).getTime() === Date.UTC(2026, 11, 9, 5, 7, 0));
   ok("isDroppedColumn spelling-tolerant", isDroppedColumn("Dia Servico") && isDroppedColumn(" confiança ") && !isDroppedColumn("Centro Custo"));
 }
 
@@ -145,6 +156,20 @@ async function realFiles(paths: string[]) {
     ok("no conditional formatting", ((out as unknown as WsInternals).conditionalFormattings ?? []).length === 0);
     const r = Array.from({ length: summary.rows }, (_, i) => Number(out.getCell(i + 2, 1).value));
     ok("sorted by ROTA", r.every((x, i) => i === 0 || r[i - 1] <= x));
+    let numText = 0;
+    let dateText = 0;
+    out.eachRow((row, rn) => {
+      if (rn === 1) return;
+      row.eachCell((c) => {
+        if (typeof c.value !== "string") return;
+        if (/^\d+$/.test(c.value)) numText++;
+        if (/^\d{2}-\d{2}-\d{4} \d{2}:\d{2}/.test(c.value)) dateText++;
+      });
+    });
+    ok("no number / date left as text", numText === 0 && dateText === 0, { numText, dateText });
+    const hid = oh.filter((_, i) => out.getColumn(i + 1).hidden);
+    ok("hidden = F N O P Q W send list", hid.join("|") === HIDDEN_ON_SEND.filter((h) => oh.includes(h)).join("|"), hid);
+    console.log(`       ocultas: ${hid.map((h) => out.getColumn(oh.indexOf(h) + 1).letter + " " + h).join(", ")}`);
     console.log(`       ${summary.rows} linhas, ${summary.routes} rotas, ${summary.keptColumns} colunas, removidas: ${summary.removedColumns.join(", ")}`);
   }
 }

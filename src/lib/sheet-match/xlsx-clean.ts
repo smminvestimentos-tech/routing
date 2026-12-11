@@ -17,7 +17,11 @@
 //     technical column (TECH_COLS);
 //   • keeps every other column, in the same order, with the reviewed values
 //     (hand-typed times stay real dates, with their number format);
-//   • keeps the widths / hidden flags the admin set on the kept columns;
+//   • every value that is a number or a date/time written as text goes out as
+//     a real number / real date (no green "número armazenado como texto"
+//     triangles, no "Converter em número" by hand);
+//   • keeps the widths the admin set; hides the same columns the admin hid by
+//     hand before sending (HIDDEN_ON_SEND), and only those;
 //   • sorts the rows by ROTA (stable — order within a route is kept);
 //   • same look as the transporter's file: FFC000 bold header, thin borders,
 //     centred, Aptos Narrow, frozen header, autofilter over the data.
@@ -48,7 +52,43 @@ export function isDroppedColumn(header: string): boolean {
   return DROP_EXACT.has(n) || /^dia\s*servi/.test(n);
 }
 
+// Columns the admin hid by hand before every email (F N O P Q W of the sent
+// file). Matched by header, so it keeps working if a column moves.
+export const HIDDEN_ON_SEND: readonly string[] = [
+  "Hora Executar",
+  "RV",
+  "CICLO",
+  "TIPO",
+  "BRINQ. (1 PAL)",
+  "BCK (1 PAL)",
+];
+const HIDDEN_SET: ReadonlySet<string> = new Set(HIDDEN_ON_SEND.map(norm));
+
 type Plain = string | number | boolean | Date | null;
+
+const DATE_TEXT = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/;
+const NUM_TEXT = /^-?(?:0|[1-9]\d{0,14})(?:[.,]\d+)?$/;
+
+/**
+ * Text that is really a number or a date ("186563525", "7001", "2",
+ * "08-12-2026 21:23:35") → the real value. Other text stays text. Leading-zero
+ * codes ("0123") stay text so no digit is lost. Dates are built in UTC, which is
+ * how exceljs turns a Date into an Excel serial (Excel has no time zone), so
+ * the clock time shown is the one typed.
+ */
+export function toRealValue(v: Plain): Plain {
+  if (typeof v !== "string") return v;
+  const s = v.trim();
+  if (s === "") return v;
+  if (NUM_TEXT.test(s)) return Number(s.replace(",", "."));
+  const m = DATE_TEXT.exec(s);
+  if (m) {
+    const [d, mo, y, h = "0", mi = "0", se = "0"] = m.slice(1);
+    const dt = new Date(Date.UTC(+y, +mo - 1, +d, +h, +mi, +se));
+    if (dt.getUTCDate() === +d && dt.getUTCMonth() === +mo - 1 && +h < 24) return dt;
+  }
+  return v;
+}
 
 // Flatten an exceljs cell value to something we can write back as-is.
 function plainValue(v: ExcelJS.CellValue): Plain {
@@ -92,6 +132,7 @@ export type CleanSummary = {
   routes: number;
   removedColumns: string[];
   keptColumns: number;
+  hiddenColumns: string[];
 };
 
 export class CleanSheetError extends Error {}
@@ -169,7 +210,7 @@ export async function buildCleanWorkbook(
     const row = ws.getRow(r);
     const cells: Cell[] = keptCols.map((c) => {
       const cell = row.getCell(c);
-      const v = plainValue(cell.value);
+      const v = toRealValue(plainValue(cell.value));
       const nf = cell.numFmt && cell.numFmt !== "General" ? cell.numFmt : undefined;
       return { v, numFmt: nf };
     });
@@ -226,12 +267,16 @@ export async function buildCleanWorkbook(
     }
   }
 
-  // Widths / hidden flags the admin left on the kept columns.
+  // Widths the admin left; hidden = exactly the columns hidden on every send.
+  const hiddenCols: string[] = [];
   keptCols.forEach((c, i) => {
     const sc = ws.getColumn(c);
     const oc = ows.getColumn(i + 1);
     if (sc.width) oc.width = sc.width;
-    if (sc.hidden) oc.hidden = true;
+    if (HIDDEN_SET.has(norm(headers[c - 1]))) {
+      oc.hidden = true;
+      hiddenCols.push(headers[c - 1]);
+    }
   });
 
   ows.views = [{ state: "frozen", ySplit: 1 }];
@@ -245,6 +290,6 @@ export async function buildCleanWorkbook(
   return {
     fileBase64,
     sheetName,
-    summary: { rows: rows.length, routes, removedColumns: removed, keptColumns: nCols },
+    summary: { rows: rows.length, routes, removedColumns: removed, keptColumns: nCols, hiddenColumns: hiddenCols },
   };
 }
