@@ -3243,7 +3243,7 @@ export function runMatch(args: RunMatchArgs): RunMatchResult {
     if (pd && !rs && !wf) {
       w.real =
         (w.real ? `${w.real} ` : "") +
-        `Plano de cargas indica ${dashPlate(pd.plan)} (nº ${pd.gps}), a folha tem ${dashPlate(pd.sheet)} — confirmar.`;
+        `Plano de cargas indica ${dashPlate(pd.plan)} (nº ${pd.gps}), a folha tem ${dashPlate(pd.sheet)} — troca de viatura? confirmar.`;
     }
     if (warehouse) {
       const cmp = compareWarehouse(w);

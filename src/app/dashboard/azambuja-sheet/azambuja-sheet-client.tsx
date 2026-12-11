@@ -26,9 +26,56 @@ type Summary = {
     routes: number;
     translated: number;
     tableMissing: boolean;
-    learned: { gps_number: string; plate: string }[];
+    suggested: { gps_number: string; plate: string }[];
   };
 };
+
+/**
+ * A «nº móvel → matrícula» pair the GPS supports for this day. Not saved on its
+ * own — trucks get swapped (Torres Novas / Vialonga fill in), so the admin
+ * confirms it.
+ */
+function GpsSuggestion({ gps_number, plate }: { gps_number: string; plate: string }) {
+  const [state, setState] = useState<"idle" | "busy" | "saved" | "error">("idle");
+  const [msg, setMsg] = useState<string | null>(null);
+  async function save() {
+    setState("busy");
+    setMsg(null);
+    try {
+      const res = await fetch("/api/fleet-gps", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ gps_number, plate }),
+      });
+      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) throw new Error(body.error ?? `Erro ${res.status}`);
+      setState("saved");
+    } catch (e) {
+      setState("error");
+      setMsg(e instanceof Error ? e.message : String(e));
+    }
+  }
+  return (
+    <span className="mr-3 inline-flex items-center gap-1">
+      <span className="font-mono">
+        {gps_number} → {plate}
+      </span>
+      {state === "saved" ? (
+        <span className="text-green-700 dark:text-green-400">gravado ✓</span>
+      ) : (
+        <button
+          type="button"
+          onClick={save}
+          disabled={state === "busy"}
+          className="rounded border border-black/20 px-1.5 text-xs hover:bg-black/5 disabled:opacity-50 dark:border-white/20 dark:hover:bg-white/10"
+        >
+          {state === "busy" ? "A gravar…" : "Gravar"}
+        </button>
+      )}
+      {msg && <span className="text-red-600">{msg}</span>}
+    </span>
+  );
+}
 
 type Result = {
   filename: string;
@@ -382,10 +429,15 @@ export function AzambujaSheetClient() {
                       traduzidos · {result.summary.planPlateFixes ?? 0} rotas com a matrícula do
                       plano · {result.summary.planPlateDisagree ?? 0} com matrícula diferente
                       (aviso em Real)
-                      {result.summary.planGps.learned.length > 0 &&
-                        ` · aprendidos: ${result.summary.planGps.learned
-                          .map((l) => `${l.gps_number} → ${l.plate}`)
-                          .join(", ")}`}
+                      {(result.summary.planGps.suggested?.length ?? 0) > 0 && (
+                        <div className="mt-1">
+                          Nº móveis novos que o GPS confirma neste dia — confirma antes de
+                          gravar (pode ter havido troca de viatura):{" "}
+                          {result.summary.planGps.suggested.map((s) => (
+                            <GpsSuggestion key={s.gps_number} {...s} />
+                          ))}
+                        </div>
+                      )}
                     </>
                   )}
                 </li>

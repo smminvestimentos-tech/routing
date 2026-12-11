@@ -4,7 +4,8 @@
 // route's first line). fleet_gps_numbers (0047) turns it into a plate; the
 // matcher then uses it as a second source for the route's plate (match.ts,
 // «Matrícula do plano de cargas»). Numbers the table doesn't know yet are
-// learnt from days where the GPS confirms who did the route.
+// suggested from days where the GPS confirms who did the route — never saved
+// on their own (trucks get swapped); the admin confirms each one.
 
 import { normalizeGpsNumber } from "@/lib/fleet/gps-numbers";
 import type { PlanLine } from "@/lib/azambuja-sheet/plano";
@@ -22,7 +23,7 @@ export function planGpsByRota(plan: readonly PlanLine[]): Map<string, string> {
 }
 
 /**
- * New «nº GPS -> matrícula» pairs to remember: a plan number the table doesn't
+ * «nº GPS -> matrícula» pairs to suggest: a plan number the table doesn't
  * know, on a route whose final plate stopped at at least half of the route's
  * stores (GPS proof). A number seen with two different confirmed plates the
  * same day is skipped (ambiguous). `plate` is returned normalised (no hyphens).

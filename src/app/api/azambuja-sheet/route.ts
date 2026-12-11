@@ -586,20 +586,17 @@ export async function POST(request: NextRequest) {
 
   const { rows, header: outHeader, summary } = matched;
 
-  // Learn «nº GPS -> matrícula» for plan numbers the table didn't know, when
-  // the GPS confirms the route's truck. Never overwrites an existing row.
-  let gpsLearned: { gps_number: string; plate: string }[] = [];
-  if (gpsTableOk) {
-    const pairs = learnGpsPairs(gpsByRota, matched.routePlates, knownGps);
-    if (pairs.length > 0) {
-      const now = new Date().toISOString();
-      const { error } = await supabase.from("fleet_gps_numbers").upsert(
-        pairs.map((p) => ({ gps_number: p.gps_number, plate: dashPlate(p.plate), source: "aprendido", updated_at: now })),
-        { onConflict: "gps_number", ignoreDuplicates: true },
-      );
-      if (!error) gpsLearned = pairs.map((p) => ({ ...p, plate: dashPlate(p.plate) }));
-    }
-  }
+  // Suggest «nº GPS -> matrícula» for plan numbers the table didn't know, when
+  // the GPS confirms the route's truck. Never saved on its own: trucks get
+  // swapped (Torres Novas / Vialonga trucks fill in), so on a swap day the
+  // plan's number belongs to another truck than the one that drove. The admin
+  // confirms each pair in the summary (POST /api/fleet-gps, source manual).
+  const gpsSuggested = gpsTableOk
+    ? learnGpsPairs(gpsByRota, matched.routePlates, knownGps).map((p) => ({
+        ...p,
+        plate: dashPlate(p.plate),
+      }))
+    : [];
 
   // Keep the transporter's original sheet name when it's a valid one (it
   // usually encodes the day, "route-806-YYYYMMDD…") — Excel rejects names over
@@ -635,7 +632,7 @@ export async function POST(request: NextRequest) {
               routes: gpsByRota.size,
               translated: planPlateByRota?.size ?? 0,
               tableMissing: gpsByRota.size > 0 && !gpsTableOk,
-              learned: gpsLearned,
+              suggested: gpsSuggested,
             },
           }
         : {}),
