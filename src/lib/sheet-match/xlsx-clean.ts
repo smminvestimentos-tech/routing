@@ -52,7 +52,7 @@ export function isDroppedColumn(header: string): boolean {
   return DROP_EXACT.has(n) || /^dia\s*servi/.test(n);
 }
 
-// Columns the admin hid by hand before every email (F N O P Q W of the sent
+// Columns the admin hid by hand before every email (F N O P Q W X of the sent
 // file). Matched by header, so it keeps working if a column moves.
 export const HIDDEN_ON_SEND: readonly string[] = [
   "Hora Executar",
@@ -61,6 +61,7 @@ export const HIDDEN_ON_SEND: readonly string[] = [
   "TIPO",
   "BRINQ. (1 PAL)",
   "BCK (1 PAL)",
+  "BRINQ. (1/2 PAL)",
 ];
 const HIDDEN_SET: ReadonlySet<string> = new Set(HIDDEN_ON_SEND.map(norm));
 

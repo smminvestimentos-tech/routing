@@ -469,8 +469,8 @@ export function AzambujaSheetClient() {
           <strong>sem</strong> as colunas técnicas ocultas e{" "}
           <strong>sem</strong> cores de alerta, ordenado por <strong>ROTA</strong>,
           com <strong>tudo convertido para número</strong> (horas como datas
-          reais) e as colunas <strong>F N O P Q W</strong> já ocultas (Hora
-          Executar, RV, CICLO, TIPO, BRINQ. e BCK 1 PAL). As tuas correções
+          reais) e as colunas <strong>F N O P Q W X</strong> já ocultas (Hora
+          Executar, RV, CICLO, TIPO, BRINQ. 1 PAL, BCK 1 PAL e BRINQ. 1/2 PAL). As tuas correções
           (horas, matrículas) ficam todas. Não é preciso mexer em nada à mão.
         </p>
         <label className="mt-4 flex flex-col gap-2 text-sm">

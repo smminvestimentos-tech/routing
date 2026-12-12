@@ -168,7 +168,7 @@ async function realFiles(paths: string[]) {
     });
     ok("no number / date left as text", numText === 0 && dateText === 0, { numText, dateText });
     const hid = oh.filter((_, i) => out.getColumn(i + 1).hidden);
-    ok("hidden = F N O P Q W send list", hid.join("|") === HIDDEN_ON_SEND.filter((h) => oh.includes(h)).join("|"), hid);
+    ok("hidden = F N O P Q W X send list", hid.join("|") === HIDDEN_ON_SEND.filter((h) => oh.includes(h)).join("|"), hid);
     console.log(`       ocultas: ${hid.map((h) => out.getColumn(oh.indexOf(h) + 1).letter + " " + h).join(", ")}`);
     console.log(`       ${summary.rows} linhas, ${summary.routes} rotas, ${summary.keptColumns} colunas, removidas: ${summary.removedColumns.join(", ")}`);
   }
